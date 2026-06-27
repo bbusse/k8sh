@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+#
+# k8sh
+#
+# SPDX-FileCopyrightText: Björn Busse <bj.rn@baerlin.eu>
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Show suspended resources
+function k8s_suspended() {
+	kubectl get all -A -o json | jq -r '.items[] | select(.spec.suspend==true) | [.metadata.name,.spec.suspend] | @tsv'
+}
+
+# Show pods that are not Ready
+function k8s_pods_not_ready() {
+	local scope
+	scope=""
+
+	if [[ "$1" == "-A" || "$1" == "--all-namespaces" ]]; then
+		scope="-A"
+	fi
+
+	{
+		printf 'NAME\tPHASE\n'
+		kubectl get pods $scope -o json | jq -r '
+                .items[]
+                | select((.metadata.namespace // "") | contains("dev-platform") | not)
+                | select((.status.phase // "") != "Succeeded" and (.status.phase // "") != "Failed")
+                | ((.status.conditions // []) | map(select(.type == "Ready")) | .[0].status // "Unknown") as $ready_status
+                | select($ready_status != "True")
+                | [
+                        (.metadata.name // "-"),
+                        (.status.phase // "Unknown")
+                    ]
+                | @tsv'
+	} | column -t
+}
+
+# Count pods that are not Ready
+function k8s_pods_not_ready_count() {
+	local scope
+	scope=""
+
+	if [[ "$1" == "-A" || "$1" == "--all-namespaces" ]]; then
+		scope="-A"
+	fi
+
+	kubectl get pods $scope -o json | jq -r '
+        [
+            .items[]
+            | select((.metadata.namespace // "") | contains("dev-platform") | not)
+            | select((.status.phase // "") != "Succeeded" and (.status.phase // "") != "Failed")
+            | ((.status.conditions // []) | map(select(.type == "Ready")) | .[0].status // "Unknown") as $ready_status
+            | select($ready_status != "True")
+        ]
+        | length'
+}
+
+# Count pods by phase: Running/Succeeded, Pending, Failed
+function k8s_pod_phases_count() {
+	local counts
+	counts=$(kubectl get pods -A -o json | jq -r '
+    .items[] | .status.phase
+    ' | sort | uniq -c)
+
+	local running=0 pending=0 failed=0
+
+	while IFS= read -r line; do
+		local count
+		local phase
+		count=$(echo "$line" | awk '{print $1}' | xargs)
+		phase=$(echo "$line" | awk '{print $2}' | xargs)
+
+		case "$phase" in
+		Running | Succeeded) running=$((running + count)) ;;
+		Pending) pending=$((pending + count)) ;;
+		Failed | Unknown) failed=$((failed + count)) ;;
+		esac
+	done <<<"$counts"
+
+	printf '%d\t%d\t%d\n' "$running" "$pending" "$failed"
+}
+
+# Count nodes in the current cluster
+function k8s_node_count() {
+	kubectl get nodes --no-headers 2>/dev/null | wc -l | tr -d ' '
+}
+
+# Count pods in the current cluster
+function k8s_pods_count() {
+	kubectl get pods -A --no-headers 2>/dev/null | wc -l | tr -d ' '
+}
+
+# Show top pods by CPU usage
+function k8s_pods_cpu_top() {
+	local n="${1:-5}"
+	kubectl top pods -A --no-headers --sort-by=cpu 2>/dev/null | head -n "$n" | sed -E 's/^(.* +)([^ ]+)( +)([^ ]+)$/\1\4\3\2/'
+}
+
+# Show top pods by memory usage
+function k8s_pods_mem_top() {
+	local n="${1:-5}"
+	kubectl top pods -A --no-headers --sort-by=memory 2>/dev/null | head -n "$n"
+}
+
+# Show top pods by CPU and memory usage
+function k8s_pods_top() {
+	local n="${1:-5}"
+	local cpu_output
+	local mem_output
+
+	cpu_output="$(k8s_pods_cpu_top "$n")"
+	mem_output="$(k8s_pods_mem_top "$n")"
+
+	printf '\033[1mCPU\033[0m\n'
+	printf '%s\n' "$cpu_output"
+	printf '\n'
+	printf '\033[1mMemory\033[0m\n'
+	printf '%s\n' "$mem_output"
+}
+
+# Show nodepools
+function k8s_nodepools() {
+	kubectl get nodepools | awk '
+    NR == 1 {
+        print $1, $3, $4
+        next
+    }
+    {
+        print $1, $3, $4
+    }' | column -t | awk '
+    NR == 1 {
+        print
+        print ""
+        next
+    }
+    {
+        print
+    }'
+}
+
+# Show recent cluster events, optionally excluding patterns
+function k8s_events() {
+	local exclude=""
+
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--exclude)
+			exclude="$2"
+			shift 2
+			;;
+		*) shift ;;
+		esac
+	done
+
+	if [[ -n "$exclude" ]]; then
+		kubectl get events -A --sort-by='.lastTimestamp' --no-headers 2>/dev/null | grep -v "$exclude" | tail -40
+	else
+		kubectl get events -A --sort-by='.lastTimestamp' --no-headers 2>/dev/null | tail -40
+	fi
+}
