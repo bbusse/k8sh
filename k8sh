@@ -4,6 +4,7 @@
 #
 # SPDX-FileCopyrightText: Björn Busse <bj.rn@baerlin.eu>
 # SPDX-License-Identifier: BSD-3-Clause
+#
 
 # Show suspended resources
 function k8s_suspended() {
@@ -116,6 +117,40 @@ function k8s_pods_top() {
 	printf '\n'
 	printf '\033[1mMemory\033[0m\n'
 	printf '%s\n' "$mem_output"
+}
+
+# Check pod health
+k8s_pod_healthy() {
+    local service="$1"
+    local namespace="$2"
+
+    # Get all pod names behind the service, one per line
+    pods=$(kubectl get endpoints "$service" -n "$namespace" \
+        -o jsonpath='{range .subsets[*].addresses[*]}{.targetRef.name}{"\n"}{end}')
+
+    # If no pods are found, service is not healthy
+    if [ -z "$pods" ]; then
+        printf "1\n"
+        return 1
+    fi
+
+    # Check readiness of each pod.
+    # Use a here-doc loop so word-splitting is never an issue (zsh/bash safe)
+    # and `return` inside still exits the function correctly.
+    while IFS= read -r pod; do
+        [ -z "$pod" ] && continue
+        ready=$(kubectl get pod "$pod" -n "$namespace" \
+            -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
+        if [ "$ready" != "True" ]; then
+            printf "1\n"
+            return 1
+        fi
+    done <<EOF
+$pods
+EOF
+
+    printf "0\n"
+    return 0
 }
 
 # Show nodepools
