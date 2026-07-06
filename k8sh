@@ -193,3 +193,91 @@ function k8s_events() {
 		kubectl get events -A --sort-by='.lastTimestamp' --no-headers 2>/dev/null | tail -40
 	fi
 }
+
+# Get request count for a service via target group from ALB
+k8s_svc_alb_request_count() {
+    local service="$1"
+    local namespace="$2"
+
+    # Try Service LoadBalancer hostname first (type: LoadBalancer with ALB)
+    local lb_dns
+    lb_dns=$(kubectl get svc "$service" -n "$namespace" \
+        -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null)
+
+    # Fall back to an Ingress that backends to this service (AWS Load Balancer Controller).
+    # Handle both the v1 format (.backend.service.name) and the legacy v1beta1
+    # format (.backend.serviceName), and also spec-level defaultBackend.
+    if [ -z "$lb_dns" ]; then
+        lb_dns=$(kubectl get ingress -n "$namespace" -o json 2>/dev/null \
+            | jq -r --arg svc "$service" '
+                .items[] | select(
+                    (.spec.rules[]?.http.paths[]?.backend.service.name    == $svc) or
+                    (.spec.rules[]?.http.paths[]?.backend.serviceName      == $svc) or
+                    (.spec.defaultBackend?.service.name                    == $svc) or
+                    (.spec.defaultBackend?.serviceName                     == $svc)
+                ) | .status.loadBalancer.ingress[0].hostname // empty
+            ' \
+            | head -1)
+    fi
+
+    if [ -z "$lb_dns" ]; then
+        printf "ERROR: No LoadBalancer found for service %s in namespace %s\n" "$service" "$namespace"
+        return 1
+    fi
+
+    # Get the ALB ARN from AWS
+    local lb_arn
+    lb_arn=$(aws elbv2 describe-load-balancers \
+        --query "LoadBalancers[?DNSName=='$lb_dns'].LoadBalancerArn" \
+        --output text)
+
+    if [ -z "$lb_arn" ]; then
+        printf "ERROR: Could not find ALB ARN for DNS %s\n" "$lb_dns"
+        return 1
+    fi
+
+    # Get the Target Group ARN for this ALB (take first when multiple TGs exist)
+    local tg_arn
+    tg_arn=$(aws elbv2 describe-target-groups \
+        --query "TargetGroups[?contains(LoadBalancerArns, '$lb_arn')].TargetGroupArn" \
+        --output text | awk '{print $1}')
+
+    if [ -z "$tg_arn" ]; then
+        printf "ERROR: No TargetGroup found for ALB %s\n" "$lb_arn"
+        return 1
+    fi
+
+    # CloudWatch expects short-form dimension values, not full ARNs:
+    #   LoadBalancer  → app/name/id
+    #   TargetGroup   → targetgroup/name/id
+    local lb_dim tg_dim
+    lb_dim=$(printf '%s' "$lb_arn" | sed 's|.*:loadbalancer/||')
+    tg_dim=$(printf '%s' "$tg_arn" | sed 's|.*:targetgroup/|targetgroup/|')
+
+    # Query CloudWatch for RequestCount over last 5 minutes
+    # Use portable epoch arithmetic: GNU date needs -d @epoch, BSD date needs -r epoch
+    local _now _start_epoch _start_time _end_time
+    _now=$(date +%s)
+    _start_epoch=$((_now - 300))
+    _end_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    if date -u -d "@${_start_epoch}" +%Y-%m-%dT%H:%M:%SZ >/dev/null 2>&1; then
+        _start_time=$(date -u -d "@${_start_epoch}" +%Y-%m-%dT%H:%M:%SZ)
+    else
+        _start_time=$(date -u -r "${_start_epoch}" +%Y-%m-%dT%H:%M:%SZ)
+    fi
+
+    local result
+    result=$(aws cloudwatch get-metric-statistics \
+        --namespace AWS/ApplicationELB \
+        --metric-name RequestCount \
+        --dimensions Name=TargetGroup,Value="$tg_dim" Name=LoadBalancer,Value="$lb_dim" \
+        --start-time "$_start_time" \
+        --end-time "$_end_time" \
+        --period 300 \
+        --statistics Sum \
+        --query 'Datapoints[0].Sum' \
+        --output text)
+
+    # Round float to integer for compact BigText display (CloudWatch returns e.g. 19423.0)
+    printf "%s\n" "${result:-0}" | awk '{printf "%d\n", $1}'
+}
